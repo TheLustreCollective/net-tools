@@ -208,3 +208,35 @@ async fn readiness_wakes_allow_reentrant_executors() {
     ));
     assert!(!socket.is_closed(), "the scheduled bind completed");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn waiting_reader_receives_once_a_held_port_is_released() {
+    let socket = Arc::new(UdpSocket::bind_local_v4(0).unwrap());
+    let addr = socket.local_addr().unwrap();
+    let holder = {
+        let state = socket.socket.read().unwrap();
+        let (inner, _) = state.try_get_connected().unwrap();
+        socket2::SockRef::from(inner).try_clone().unwrap()
+    };
+    assert_eq!(
+        socket.rebind().unwrap_err().kind(),
+        io::ErrorKind::AddrInUse
+    );
+    let reader = tokio::spawn({
+        let socket = Arc::clone(&socket);
+        async move {
+            let mut bytes = [0; 1];
+            socket
+                .recv_from(&mut bytes)
+                .await
+                .map(|(n, _)| bytes[..n].to_vec())
+        }
+    });
+    drop(holder);
+    poll_fn(|cx| socket.poll_writable(cx)).await.unwrap();
+    assert_eq!(socket.local_addr().unwrap(), addr);
+    let peer = UdpSocket::bind_local_v4(0).unwrap();
+    peer.send_to(&[7], addr).await.unwrap();
+    assert_eq!(reader.await.unwrap().unwrap(), vec![7]);
+}
